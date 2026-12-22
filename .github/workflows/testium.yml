@@ -32,5 +32,5 @@ jobs:
         with:
           version: 0.1.0
           release-base-url: https://github.com/alfonsodg/testium-sample-public/releases/download/v0.1.0
-          checksum: e7fee97a3a4e651366ae19f001172c81d68f24e7bbe834dee0ddff766c050c14
+          checksum: dd631b36ecb1e8fb2150191aea6fc58744f78fecfc46d13a7e5bcc8a8b05dcbd
           cache-dir: ${{ runner.temp }}/testium-cache
