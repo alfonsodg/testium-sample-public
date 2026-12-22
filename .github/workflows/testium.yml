@@ -1,0 +1,36 @@
+name: testium
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+jobs:
+  analyse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Restore the analysis cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/testium-cache
+          key: testium-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**', 'testium.toml') }}
+          restore-keys: |
+            testium-${{ runner.os }}-
+
+      - name: Analyse with testium
+        uses: ./ci/github
+        with:
+          version: 0.1.0
+          release-base-url: https://github.com/alfonsodg/testium-sample-public/releases/download/v0.1.0
+          checksum: e7fee97a3a4e651366ae19f001172c81d68f24e7bbe834dee0ddff766c050c14
+          cache-dir: ${{ runner.temp }}/testium-cache

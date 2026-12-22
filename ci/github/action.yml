@@ -1,0 +1,513 @@
+name: "testium"
+description: "Analyse a repository with testium, upload the SARIF report to code scanning, annotate the changed lines and fail the job when the quality gate fails."
+author: "testium"
+
+inputs:
+  version:
+    description: "Exact release to install, for example 1.4.0. Required when `install` is `release`; a range or a moving tag such as `latest` is refused."
+    required: false
+    default: ""
+  install:
+    description: "How the binary is obtained: `release` downloads the pinned release, `none` uses the binary `binary-path` names."
+    required: false
+    default: "release"
+  release-base-url:
+    description: "Base URL of the release assets; the action downloads `<base>/<archive-name>`. Required when `install` is `release`, and it must be an https URL."
+    required: false
+    default: ""
+  archive-name:
+    description: "Name of the release archive. Empty means `testium-<version>-<target>.tar.gz`; the archive is a `.tar.gz` that holds a `testium` binary."
+    required: false
+    default: ""
+  binary-path:
+    description: "Path of a testium binary that is already on the runner; used when `install` is `none`."
+    required: false
+    default: ""
+  target:
+    description: "Target triple of the release archive. Empty lets the action read it from the machine."
+    required: false
+    default: ""
+  checksum:
+    description: "SHA-256 of the release archive. Empty means the download is not verified, and the action says so in the log."
+    required: false
+    default: ""
+  path:
+    description: "Repository to analyse, relative to the workspace."
+    required: false
+    default: "."
+  config:
+    description: "Configuration file to read instead of the `testium.toml` of the repository."
+    required: false
+    default: ""
+  sarif-file:
+    description: "File the SARIF report is written to, relative to the workspace."
+    required: false
+    default: "testium.sarif"
+  sarif-category:
+    description: "Category code scanning matches the analysis with."
+    required: false
+    default: "testium"
+  cache:
+    description: "`true` analyses with the cache of `cache-dir`; `false` analyses every file."
+    required: false
+    default: "true"
+  cache-dir:
+    description: "Directory of the analysis cache; it must be outside the analysed repository. Empty means a directory under the temporary directory of the runner."
+    required: false
+    default: ""
+  threads:
+    description: "Threads to analyse with. Empty lets the machine decide."
+    required: false
+    default: ""
+  base-ref:
+    description: "Ref the changed lines are computed against. Empty uses the base branch of a pull request or the previous commit of a push; when no base can be resolved, no annotation is written."
+    required: false
+    default: ""
+  annotate:
+    description: "`true` writes annotations, `false` writes none."
+    required: false
+    default: "true"
+  annotate-scope:
+    description: "`changed` annotates the findings on the lines the change touches, `all` annotates every finding."
+    required: false
+    default: "changed"
+  max-annotations:
+    description: "Largest number of annotations one run writes; the rest are counted in the job summary."
+    required: false
+    default: "50"
+  upload-sarif:
+    description: "`true` uploads the SARIF report to code scanning; it needs the `security-events: write` permission."
+    required: false
+    default: "true"
+  job-summary:
+    description: "`true` writes the gate result to the job summary."
+    required: false
+    default: "true"
+  fail-on-gate:
+    description: "`true` fails the job when the gate fails; `false` reports without failing. A run that cannot finish always fails the job."
+    required: false
+    default: "true"
+  token:
+    description: "Token the SARIF upload uses. Empty means the token of the workflow."
+    required: false
+    default: ""
+
+outputs:
+  sarif-file:
+    description: "File the SARIF report was written to."
+    value: "${{ steps.analyze.outputs.sarif-file }}"
+  exit-code:
+    description: "Exit code of the analysis: 0 the gate passed, 1 the gate failed, 2 the run could not finish."
+    value: "${{ steps.analyze.outputs.exit-code }}"
+  gate-passed:
+    description: "`true` when the quality gate passed."
+    value: "${{ steps.analyze.outputs.gate-passed }}"
+  findings:
+    description: "Number of findings in the report."
+    value: "${{ steps.report.outputs.findings }}"
+  annotations:
+    description: "Number of annotations the run wrote."
+    value: "${{ steps.report.outputs.annotations }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: "Resolve the inputs"
+      id: "resolve"
+      shell: "bash"
+      env:
+        INPUT_VERSION: "${{ inputs.version }}"
+        INPUT_INSTALL: "${{ inputs.install }}"
+        INPUT_RELEASE_BASE_URL: "${{ inputs.release-base-url }}"
+        INPUT_ARCHIVE_NAME: "${{ inputs.archive-name }}"
+        INPUT_BINARY_PATH: "${{ inputs.binary-path }}"
+        INPUT_TARGET: "${{ inputs.target }}"
+        INPUT_CHECKSUM: "${{ inputs.checksum }}"
+        INPUT_PATH: "${{ inputs.path }}"
+        INPUT_CONFIG: "${{ inputs.config }}"
+        INPUT_SARIF_FILE: "${{ inputs.sarif-file }}"
+        INPUT_SARIF_CATEGORY: "${{ inputs.sarif-category }}"
+        INPUT_CACHE: "${{ inputs.cache }}"
+        INPUT_CACHE_DIR: "${{ inputs.cache-dir }}"
+        INPUT_THREADS: "${{ inputs.threads }}"
+        INPUT_BASE_REF: "${{ inputs.base-ref }}"
+        INPUT_ANNOTATE: "${{ inputs.annotate }}"
+        INPUT_ANNOTATE_SCOPE: "${{ inputs.annotate-scope }}"
+        INPUT_MAX_ANNOTATIONS: "${{ inputs.max-annotations }}"
+        INPUT_UPLOAD_SARIF: "${{ inputs.upload-sarif }}"
+        INPUT_JOB_SUMMARY: "${{ inputs.job-summary }}"
+        INPUT_FAIL_ON_GATE: "${{ inputs.fail-on-gate }}"
+        INPUT_TOKEN: "${{ inputs.token }}"
+        EVENT_NAME: "${{ github.event_name }}"
+        EVENT_BEFORE: "${{ github.event.before }}"
+        PR_BASE_REF: "${{ github.base_ref }}"
+        DEFAULT_TOKEN: "${{ github.token }}"
+      run: |
+        set -euo pipefail
+
+        fail() {
+          echo "::error::testium: $*" >&2
+          exit 1
+        }
+
+        flag() {
+          case "$2" in
+            true | false) ;;
+            *) fail "the input '$1' must be 'true' or 'false'; it is '$2'" ;;
+          esac
+        }
+
+        case "$INPUT_INSTALL" in
+          release | none) ;;
+          *) fail "the input 'install' must be 'release' or 'none'; it is '$INPUT_INSTALL'" ;;
+        esac
+
+        flag cache "$INPUT_CACHE"
+        flag annotate "$INPUT_ANNOTATE"
+        flag upload-sarif "$INPUT_UPLOAD_SARIF"
+        flag job-summary "$INPUT_JOB_SUMMARY"
+        flag fail-on-gate "$INPUT_FAIL_ON_GATE"
+
+        case "$INPUT_ANNOTATE_SCOPE" in
+          changed | all) ;;
+          *) fail "the input 'annotate-scope' must be 'changed' or 'all'; it is '$INPUT_ANNOTATE_SCOPE'" ;;
+        esac
+
+        printf '%s' "$INPUT_MAX_ANNOTATIONS" | grep -Eq '^[0-9]+$' ||
+          fail "the input 'max-annotations' must be a whole number; it is '$INPUT_MAX_ANNOTATIONS'"
+
+        if [ -n "$INPUT_THREADS" ]; then
+          printf '%s' "$INPUT_THREADS" | grep -Eq '^[1-9][0-9]*$' ||
+            fail "the input 'threads' must be 1 or more; it is '$INPUT_THREADS'"
+        fi
+
+        [ -n "${RUNNER_TEMP:-}" ] ||
+          fail "RUNNER_TEMP is not set; the action needs the temporary directory of the runner"
+        [ -n "${GITHUB_WORKSPACE:-}" ] || fail "GITHUB_WORKSPACE is not set"
+        [ -n "${GITHUB_OUTPUT:-}" ] || fail "GITHUB_OUTPUT is not set"
+
+        target=""
+        archive=""
+        binary=""
+        if [ "$INPUT_INSTALL" = "release" ]; then
+          [ -n "$INPUT_VERSION" ] ||
+            fail "the input 'version' is required when 'install' is 'release'"
+          printf '%s' "$INPUT_VERSION" |
+            grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' ||
+            fail "the input 'version' must be an exact release such as 1.4.0; it is '$INPUT_VERSION'"
+          [ -n "$INPUT_RELEASE_BASE_URL" ] ||
+            fail "the input 'release-base-url' is required when 'install' is 'release'"
+          case "$INPUT_RELEASE_BASE_URL" in
+            https://*) ;;
+            *) fail "the input 'release-base-url' must be an https URL; it is '$INPUT_RELEASE_BASE_URL'" ;;
+          esac
+          if [ -n "$INPUT_TARGET" ]; then
+            target="$INPUT_TARGET"
+          else
+            case "$(uname -s)" in
+              Linux) operating_system="unknown-linux-gnu" ;;
+              Darwin) operating_system="apple-darwin" ;;
+              *) fail "no release target for $(uname -s); pass the input 'target'" ;;
+            esac
+            case "$(uname -m)" in
+              x86_64 | amd64) architecture="x86_64" ;;
+              aarch64 | arm64) architecture="aarch64" ;;
+              *) fail "no release target for $(uname -m); pass the input 'target'" ;;
+            esac
+            target="$architecture-$operating_system"
+          fi
+          archive="$INPUT_ARCHIVE_NAME"
+          if [ -z "$archive" ]; then
+            archive="testium-$INPUT_VERSION-$target.tar.gz"
+          fi
+          case "$archive" in
+            *.tar.gz) ;;
+            *) fail "the release archive must be a .tar.gz; it is '$archive'" ;;
+          esac
+          binary="$RUNNER_TEMP/testium-bin/testium"
+        else
+          [ -n "$INPUT_BINARY_PATH" ] ||
+            fail "the input 'binary-path' is required when 'install' is 'none'"
+          case "$INPUT_BINARY_PATH" in
+            /*) binary="$INPUT_BINARY_PATH" ;;
+            *) binary="$GITHUB_WORKSPACE/$INPUT_BINARY_PATH" ;;
+          esac
+        fi
+
+        case "$INPUT_PATH" in
+          /*) analysed="$INPUT_PATH" ;;
+          *) analysed="$GITHUB_WORKSPACE/$INPUT_PATH" ;;
+        esac
+        case "$INPUT_SARIF_FILE" in
+          /*) sarif="$INPUT_SARIF_FILE" ;;
+          *) sarif="$GITHUB_WORKSPACE/$INPUT_SARIF_FILE" ;;
+        esac
+        if [ -n "$INPUT_CACHE_DIR" ]; then
+          case "$INPUT_CACHE_DIR" in
+            /*) cache_dir="$INPUT_CACHE_DIR" ;;
+            *) cache_dir="$GITHUB_WORKSPACE/$INPUT_CACHE_DIR" ;;
+          esac
+        else
+          cache_dir="$RUNNER_TEMP/testium-cache"
+        fi
+
+        base="$INPUT_BASE_REF"
+        if [ -z "$base" ]; then
+          case "$EVENT_NAME" in
+            pull_request | pull_request_target) base="$PR_BASE_REF" ;;
+            push) base="$EVENT_BEFORE" ;;
+          esac
+        fi
+        case "$base" in
+          "" | 0000000000000000000000000000000000000000) base="" ;;
+        esac
+
+        python="$(command -v python3 || command -v python || true)"
+        [ -n "$python" ] ||
+          fail "python3 is required to write the job summary and the annotations"
+
+        token="$INPUT_TOKEN"
+        if [ -z "$token" ]; then
+          token="$DEFAULT_TOKEN"
+        fi
+
+        {
+          echo "install=$INPUT_INSTALL"
+          echo "version=$INPUT_VERSION"
+          echo "target=$target"
+          echo "archive-name=$archive"
+          echo "release-base-url=$INPUT_RELEASE_BASE_URL"
+          echo "checksum=$INPUT_CHECKSUM"
+          echo "binary=$binary"
+          echo "path=$analysed"
+          echo "sarif-file=$sarif"
+          echo "sarif-category=$INPUT_SARIF_CATEGORY"
+          echo "cache=$INPUT_CACHE"
+          echo "cache-dir=$cache_dir"
+          echo "threads=$INPUT_THREADS"
+          echo "config=$INPUT_CONFIG"
+          echo "base-ref=$base"
+          echo "annotate=$INPUT_ANNOTATE"
+          echo "annotate-scope=$INPUT_ANNOTATE_SCOPE"
+          echo "max-annotations=$INPUT_MAX_ANNOTATIONS"
+          echo "upload-sarif=$INPUT_UPLOAD_SARIF"
+          echo "job-summary=$INPUT_JOB_SUMMARY"
+          echo "fail-on-gate=$INPUT_FAIL_ON_GATE"
+          echo "token=$token"
+          echo "python=$python"
+          echo "stderr-file=$RUNNER_TEMP/testium.stderr"
+          echo "outputs-file=$RUNNER_TEMP/testium-report-outputs"
+        } >>"$GITHUB_OUTPUT"
+
+    - name: "Install the pinned release of testium"
+      id: "install"
+      shell: "bash"
+      env:
+        INSTALL: "${{ steps.resolve.outputs.install }}"
+        VERSION: "${{ steps.resolve.outputs.version }}"
+        TARGET: "${{ steps.resolve.outputs.target }}"
+        ARCHIVE_NAME: "${{ steps.resolve.outputs.archive-name }}"
+        RELEASE_BASE_URL: "${{ steps.resolve.outputs.release-base-url }}"
+        CHECKSUM: "${{ steps.resolve.outputs.checksum }}"
+        BINARY: "${{ steps.resolve.outputs.binary }}"
+      run: |
+        set -euo pipefail
+
+        fail() {
+          echo "::error::testium: $*" >&2
+          exit 1
+        }
+
+        if [ "$INSTALL" = "none" ]; then
+          [ -x "$BINARY" ] ||
+            fail "the binary '$BINARY' is not an executable file"
+          "$BINARY" --version >/dev/null ||
+            fail "the binary '$BINARY' does not run"
+          echo "testium: using the binary at $BINARY"
+          echo "bin=$BINARY" >>"$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        url="$RELEASE_BASE_URL/$ARCHIVE_NAME"
+        archive="$RUNNER_TEMP/$ARCHIVE_NAME"
+        curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+          --proto '=https' --tlsv1.2 --output "$archive" "$url" ||
+          fail "the release archive could not be downloaded from $url"
+
+        if [ -n "$CHECKSUM" ]; then
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+          elif command -v shasum >/dev/null 2>&1; then
+            actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          else
+            fail "no sha256sum and no shasum to verify the archive"
+          fi
+          [ "$actual" = "$CHECKSUM" ] ||
+            fail "the archive does not match the checksum: expected $CHECKSUM, got $actual"
+          echo "testium: checksum verified: $actual"
+        else
+          echo "::warning::testium: the release archive was not verified; pass the input 'checksum' to verify it"
+        fi
+
+        directory="$RUNNER_TEMP/testium-bin"
+        rm -rf "$directory"
+        mkdir -p "$directory"
+        tar -xzf "$archive" -C "$directory" ||
+          fail "the archive could not be extracted"
+        found="$(find "$directory" -maxdepth 3 -type f -name testium | head -n 1)"
+        [ -n "$found" ] || fail "the archive does not hold a 'testium' binary"
+        chmod +x "$found"
+        "$found" --version >/dev/null ||
+          fail "the installed binary does not run"
+        echo "testium: installed $("$found" --version) from $url"
+        echo "bin=$found" >>"$GITHUB_OUTPUT"
+
+    - name: "Analyse the repository"
+      id: "analyze"
+      shell: "bash"
+      env:
+        TESTIUM_BIN: "${{ steps.install.outputs.bin }}"
+        ANALYSED_PATH: "${{ steps.resolve.outputs.path }}"
+        SARIF_FILE: "${{ steps.resolve.outputs.sarif-file }}"
+        CACHE: "${{ steps.resolve.outputs.cache }}"
+        CACHE_DIR: "${{ steps.resolve.outputs.cache-dir }}"
+        THREADS: "${{ steps.resolve.outputs.threads }}"
+        CONFIG: "${{ steps.resolve.outputs.config }}"
+        STDERR_FILE: "${{ steps.resolve.outputs.stderr-file }}"
+      run: |
+        set +e
+        set -uo pipefail
+
+        arguments=(analyze "$ANALYSED_PATH" --format sarif --output "$SARIF_FILE")
+        if [ "$CACHE" = "true" ]; then
+          mkdir -p "$CACHE_DIR"
+          arguments+=(--cache-dir "$CACHE_DIR")
+        else
+          arguments+=(--no-cache)
+        fi
+        if [ -n "$THREADS" ]; then
+          arguments+=(--threads "$THREADS")
+        fi
+        if [ -n "$CONFIG" ]; then
+          arguments+=(--config "$CONFIG")
+        fi
+
+        "$TESTIUM_BIN" "${arguments[@]}" 2>&1 | tee "$STDERR_FILE"
+        code="${PIPESTATUS[0]}"
+
+        if [ -f "$SARIF_FILE" ]; then
+          exists=true
+        else
+          exists=false
+        fi
+        {
+          echo "exit-code=$code"
+          echo "sarif-file=$SARIF_FILE"
+          echo "sarif-exists=$exists"
+          if [ "$code" = "0" ]; then
+            echo "gate-passed=true"
+          else
+            echo "gate-passed=false"
+          fi
+        } >>"$GITHUB_OUTPUT"
+
+    - name: "Write the job summary and the annotations"
+      id: "report"
+      if: "${{ steps.analyze.outputs.exit-code != '' }}"
+      shell: "bash"
+      env:
+        PYTHON: "${{ steps.resolve.outputs.python }}"
+        ACTION_PATH: "${{ github.action_path }}"
+        WORKSPACE: "${{ github.workspace }}"
+        SARIF_FILE: "${{ steps.resolve.outputs.sarif-file }}"
+        ANALYSED_PATH: "${{ steps.resolve.outputs.path }}"
+        BASE_REF: "${{ steps.resolve.outputs.base-ref }}"
+        ANNOTATE: "${{ steps.resolve.outputs.annotate }}"
+        ANNOTATE_SCOPE: "${{ steps.resolve.outputs.annotate-scope }}"
+        MAX_ANNOTATIONS: "${{ steps.resolve.outputs.max-annotations }}"
+        JOB_SUMMARY: "${{ steps.resolve.outputs.job-summary }}"
+        STDERR_FILE: "${{ steps.resolve.outputs.stderr-file }}"
+        OUTPUTS_FILE: "${{ steps.resolve.outputs.outputs-file }}"
+        EXIT_CODE: "${{ steps.analyze.outputs.exit-code }}"
+      run: |
+        set -euo pipefail
+
+        arguments=(
+          --sarif "$SARIF_FILE"
+          --repo "$ANALYSED_PATH"
+          --workspace "$WORKSPACE"
+          --scope "$ANNOTATE_SCOPE"
+          --max-annotations "$MAX_ANNOTATIONS"
+          --exit-code "$EXIT_CODE"
+          --outputs-file "$OUTPUTS_FILE"
+        )
+        if [ -n "$BASE_REF" ]; then
+          arguments+=(--base "$BASE_REF")
+        fi
+        if [ -f "$STDERR_FILE" ]; then
+          arguments+=(--stderr-file "$STDERR_FILE")
+        fi
+        if [ "$ANNOTATE" = "true" ]; then
+          arguments+=(--annotate)
+        fi
+        if [ "$JOB_SUMMARY" = "true" ]; then
+          arguments+=(--summary-file "$GITHUB_STEP_SUMMARY")
+        fi
+
+        "$PYTHON" "$ACTION_PATH/report.py" "${arguments[@]}"
+        cat "$OUTPUTS_FILE" >>"$GITHUB_OUTPUT"
+
+    - name: "Upload the SARIF report to code scanning"
+      if: "${{ !cancelled() && steps.resolve.outputs.upload-sarif == 'true' && steps.analyze.outputs.sarif-exists == 'true' }}"
+      uses: "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c" # v4.39.7
+      with:
+        sarif_file: "${{ steps.analyze.outputs.sarif-file }}"
+        category: "${{ steps.resolve.outputs.sarif-category }}"
+        token: "${{ steps.resolve.outputs.token }}"
+
+    - name: "Fail the job when the gate failed"
+      id: "gate"
+      if: "${{ always() }}"
+      shell: "bash"
+      env:
+        EXIT_CODE: "${{ steps.analyze.outputs.exit-code }}"
+        SARIF_EXISTS: "${{ steps.analyze.outputs.sarif-exists }}"
+        SARIF_FILE: "${{ steps.analyze.outputs.sarif-file }}"
+        FAIL_ON_GATE: "${{ steps.resolve.outputs.fail-on-gate }}"
+      run: |
+        set -euo pipefail
+
+        if [ -z "$EXIT_CODE" ]; then
+          echo "::error::testium: the analysis did not run; no exit code was captured"
+          exit 1
+        fi
+
+        case "$EXIT_CODE" in
+          0 | 1)
+            if [ "$SARIF_EXISTS" != "true" ]; then
+              echo "::error::testium: the analysis wrote no SARIF report at $SARIF_FILE"
+              exit 1
+            fi
+            ;;
+        esac
+
+        case "$EXIT_CODE" in
+          0)
+            echo "::notice::testium: the quality gate passed"
+            ;;
+          1)
+            if [ "$FAIL_ON_GATE" = "true" ]; then
+              echo "::error::testium: the quality gate failed"
+              exit 1
+            fi
+            echo "::warning::testium: the quality gate failed and 'fail-on-gate' is false"
+            ;;
+          2)
+            echo "::error::testium: the analysis could not finish (exit code 2)"
+            exit 1
+            ;;
+          *)
+            echo "::error::testium: the analysis ended with the unexpected exit code $EXIT_CODE"
+            exit 1
+            ;;
+        esac
